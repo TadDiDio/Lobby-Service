@@ -178,7 +178,7 @@ namespace LobbyService
             _provider.OnLocalMemberKicked += LocalMemberKicked;
             _provider.OnReceivedInvitation += ReceivedInvite;
             
-            _joinOperations.Add(_provider.GetHashCode(), new List<Task>());
+            _joinOperations[_provider.GetHashCode()] = new List<Task>();
             
             ConstructCapabilities();
             
