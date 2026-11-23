@@ -196,7 +196,7 @@ namespace LobbyService.LocalServer
                 Value = value
             });
             
-            return false;
+            return true;
         }
 
         public override void SetLocalMemberData(ProviderId lobbyId, string key, string value)
