@@ -1,3 +1,7 @@
+## [1.2.3] - 2026-05-11
+### Provider swap bugfix
+- Fixed bug that caused provider swaps to reference old modules.
+
 ## [1.2.2] - 2026-05-11
 ### Directory creation bugfix
 - Fixed bug that created lots of file pathes

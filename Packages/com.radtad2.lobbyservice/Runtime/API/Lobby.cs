@@ -107,16 +107,6 @@ namespace LobbyService
             if (_controller == null)
             {
                 _controller = new LobbyController(newProvider, _rules);
-                
-                // ReSharper disable SuspiciousTypeConversion.Global
-                ((ModuleProxy<IBrowserAPIInternal>)Browser)?.AttachTarget(_controller.Browser);
-                ((ModuleProxy<IBrowserFilterAPI>)Browser?.Filter)?.AttachTarget(_controller.Browser.Filter);
-                ((ModuleProxy<IBrowserSorterAPI>)Browser?.Sorter)?.AttachTarget(_controller.Browser.Sorter);
-                
-                ((ModuleProxy<IFriendAPI>)Friends).AttachTarget(_controller.Friends);
-                ((ModuleProxy<IChatAPI>)Chat).AttachTarget(_controller.Chat);
-                ((ModuleProxy<IProcedureAPI>)Procedure).AttachTarget(_controller.Procedures);
-                // ReSharper restore SuspiciousTypeConversion.Global
 
                 _controller.OnEnteredLobby      += () => OnEnteredLobby?.Invoke();
                 _controller.OnLeftLobby         += i  => OnLeftLobby?.Invoke(i);
@@ -127,11 +117,24 @@ namespace LobbyService
                 _controller.OnLobbyDataUpdated  += d  => OnLobbyDataUpdated?.Invoke(d);
                 _controller.OnMemberDataUpdated += d  => OnMemberDataUpdated?.Invoke(d);
                 
-                if (_rules.AutoStartFriendPolling) Friends.StartPolling(_rules.FriendDiscoveryFilter, _rules.FriendPollingRateSeconds);
-            
                 _preInitWrapper.Flush();
             }
-            else _controller.SetProvider(newProvider);
+            else
+            {
+                _controller.SetProvider(newProvider);
+            }
+            
+            // ReSharper disable SuspiciousTypeConversion.Global
+            ((ModuleProxy<IBrowserAPIInternal>)Browser)?.AttachTarget(_controller.Browser);
+            ((ModuleProxy<IBrowserFilterAPI>)Browser?.Filter)?.AttachTarget(_controller.Browser.Filter);
+            ((ModuleProxy<IBrowserSorterAPI>)Browser?.Sorter)?.AttachTarget(_controller.Browser.Sorter);
+                
+            ((ModuleProxy<IFriendAPI>)Friends).AttachTarget(_controller.Friends);
+            ((ModuleProxy<IChatAPI>)Chat).AttachTarget(_controller.Chat);
+            ((ModuleProxy<IProcedureAPI>)Procedure).AttachTarget(_controller.Procedures);
+            // ReSharper restore SuspiciousTypeConversion.Global
+            
+            if (_rules.AutoStartFriendPolling) Friends.StartPolling(_rules.FriendDiscoveryFilter, _rules.FriendPollingRateSeconds);
         }
 
         #region Core
