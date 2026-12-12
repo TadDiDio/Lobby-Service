@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Net;
 using System.Threading;
@@ -23,6 +24,22 @@ namespace LobbyService.LocalServer
         private static Dictionary<string, LobbySnapshot> _cachedLobbies;
         
         private static CancellationTokenSource _shutdownCts;
+
+        // Event delivery. Events arrive on the socket thread; they are queued in arrival order and dispatched on
+        // the main thread. A pending Create/Join puts a barrier in the queue where its response arrived. Nothing
+        // after the barrier is dispatched until the caller has received the response, so events that happened
+        // after the snapshot reach the lobby controller only once it is in the lobby, instead of being dropped.
+        private sealed class EnterBarrier
+        {
+            public Guid RequestId;
+        }
+
+        private static readonly ConcurrentQueue<object> _inbox = new();
+        private static readonly ConcurrentDictionary<Guid, bool> _pendingEnters = new(); // request id -> released
+        private static readonly object _drainLock = new();
+        private static bool _draining;
+        private static SynchronizationContext _mainContext;
+        private static string _fallbackInstanceId;
 
         static LocalLobby()
         {
@@ -52,11 +69,12 @@ namespace LobbyService.LocalServer
             {
                 ConsoleRedirector.Redirect();
                 
+                _mainContext = SynchronizationContext.Current;
                 _cachedLobbies = new Dictionary<string, LobbySnapshot>();
                 _client = new LocalLobbyClient(IPAddress.Loopback, LobbyConfig.Port);
                 if (!await _client.ConnectAsync(token)) return false;
 
-                var welcome = await GetResponseAsync<WelcomeResponse>(new ConnectRequest(), 3f, token);
+                var welcome = await GetResponseAsync<WelcomeResponse>(new ConnectRequest { InstanceId = GetInstanceId() }, 3f, token);
 
                 if (token.IsCancellationRequested) return false;
                 
@@ -82,8 +100,33 @@ namespace LobbyService.LocalServer
             }
             finally
             {
-                if (!Initialized) _initTask = null;
+                if (!Initialized)
+                {
+                    _initTask = null;
+
+                    // Don't leak a half-initialized connection: the server would keep it registered as a user.
+                    if (_client != null) _client.OnMessageReceived -= HandleMessage;
+                    _client?.Dispose();
+                    _client = null;
+                }
                 _shutdownCts = null;
+            }
+        }
+
+        /// <summary>
+        /// Identifies this process to the server, which keeps at most one connection per process.
+        /// Stable across provider re-initialization and domain reloads; different for every process.
+        /// </summary>
+        private static string GetInstanceId()
+        {
+            try
+            {
+                using var process = System.Diagnostics.Process.GetCurrentProcess();
+                return $"{Environment.MachineName}:{process.Id}:{process.StartTime.ToUniversalTime().Ticks}";
+            }
+            catch
+            {
+                return _fallbackInstanceId ??= Guid.NewGuid().ToString();
             }
         }
 
@@ -107,7 +150,12 @@ namespace LobbyService.LocalServer
             _localUser = null;
 
             _cachedLobbies = null;
+            if (_client != null) _client.OnMessageReceived -= HandleMessage;
             _client?.Dispose();
+            _client = null;
+
+            while (_inbox.TryDequeue(out _)) { }
+            _pendingEnters.Clear();
             
             ConsoleRedirector.Return();
         }
@@ -118,11 +166,15 @@ namespace LobbyService.LocalServer
             _client.Send(message);
         }
         
-        private static async Task<RequestResponse<T>> GetResponseAsync<T>(IRequest request, float timeoutSeconds, CancellationToken token = default) where T : IResponse
+        private static Task<RequestResponse<T>> GetResponseAsync<T>(IRequest request, float timeoutSeconds, CancellationToken token = default) where T : IResponse
+        {
+            return GetResponseAsync<T>(Message.CreateRequest(request), timeoutSeconds, token);
+        }
+
+        private static async Task<RequestResponse<T>> GetResponseAsync<T>(Message message, float timeoutSeconds, CancellationToken token = default) where T : IResponse
         {
             try
             {
-                var message = Message.CreateRequest(request);
                 var task = _client.WaitForResponse(message.RequestId, timeoutSeconds, token);
 
                 _client.Send(message);
@@ -178,12 +230,96 @@ namespace LobbyService.LocalServer
             _cachedLobbies[snapshot.LobbyId.ToString()] = snapshot;
         }
         
+        /// <summary>
+        /// Sends a Create or Join request. Events that arrive after its response are held back until the
+        /// response has been handed to the caller.
+        /// </summary>
+        private static async Task<RequestResponse<EnterResponse>> EnterAsync(IRequest request, float timeoutSeconds, CancellationToken token)
+        {
+            var message = Message.CreateRequest(request);
+            _pendingEnters[message.RequestId] = false;
+
+            try
+            {
+                return await GetResponseAsync<EnterResponse>(message, timeoutSeconds, token);
+            }
+            finally
+            {
+                // The caller's continuation (provider -> lobby controller) runs inline on this main thread
+                // context as soon as we return, so the controller applies the snapshot before the posted drain
+                // dispatches the held events.
+                _pendingEnters[message.RequestId] = true;
+                ScheduleDrain();
+            }
+        }
+
+        // Socket thread.
         private static void HandleMessage(Message message)
         {
+            if (message.RequestId != Guid.Empty && _pendingEnters.ContainsKey(message.RequestId))
+            {
+                _inbox.Enqueue(new EnterBarrier { RequestId = message.RequestId });
+                ScheduleDrain();
+                return;
+            }
+
             if (!MessageTypeRegistry.TryGetType(message.Type, out var type)) return;
 
             if (message.Payload.ToObject(type) is not IEvent evt) return;
 
+            _inbox.Enqueue(evt);
+            ScheduleDrain();
+        }
+
+        private static void ScheduleDrain()
+        {
+            var context = _mainContext;
+            if (context != null) context.Post(_ => Drain(), null);
+            else Drain();
+        }
+
+        private static void Drain()
+        {
+            lock (_drainLock)
+            {
+                // A handler may call back into LocalLobby; the outer loop keeps going, so don't nest.
+                if (_draining) return;
+                _draining = true;
+
+                try
+                {
+                    while (_inbox.TryPeek(out var item))
+                    {
+                        if (item is EnterBarrier barrier)
+                        {
+                            if (_pendingEnters.TryGetValue(barrier.RequestId, out var released) && !released) return;
+
+                            _inbox.TryDequeue(out _);
+                            _pendingEnters.TryRemove(barrier.RequestId, out _);
+                            continue;
+                        }
+
+                        _inbox.TryDequeue(out _);
+
+                        try
+                        {
+                            Dispatch((IEvent)item);
+                        }
+                        catch (Exception e)
+                        {
+                            Debug.LogException(e);
+                        }
+                    }
+                }
+                finally
+                {
+                    _draining = false;
+                }
+            }
+        }
+
+        private static void Dispatch(IEvent evt)
+        {
             switch (evt)
             {
                 case OtherMemberJoinedEvent joined:
@@ -255,12 +391,12 @@ namespace LobbyService.LocalServer
 
         public static async Task<RequestResponse<EnterResponse>> Create(CreateLobbyRequest request, float timeoutSeconds = 3f, CancellationToken token = default)
         {
-           return await GetResponseAsync<EnterResponse>(request, timeoutSeconds, token);
+           return await EnterAsync(request, timeoutSeconds, token);
         }
         
         public static async Task<RequestResponse<EnterResponse>> Join(JoinLobbyRequest request, float timeoutSeconds = 3f, CancellationToken token = default)
         {
-            return await GetResponseAsync<EnterResponse>(request, timeoutSeconds, token);
+            return await EnterAsync(request, timeoutSeconds, token);
         }
 
         public static void Leave(LeaveLobbyRequest request)

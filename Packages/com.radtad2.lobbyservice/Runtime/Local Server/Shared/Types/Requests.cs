@@ -2,7 +2,15 @@ namespace LobbyService.LocalServer
 {
     public interface IRequest { }
 
-    public class ConnectRequest : IRequest { }
+    public class ConnectRequest : IRequest
+    {
+        /// <summary>
+        /// Identifies the connecting process. If a process reconnects while its previous connection is still
+        /// registered, the server drops the previous one so a single process never shows up twice.
+        /// Optional: null keeps the old behaviour.
+        /// </summary>
+        public string InstanceId { get; set; }
+    }
     public class DisconnectRequest : IRequest { }
     
     public class CreateLobbyRequest : IRequest

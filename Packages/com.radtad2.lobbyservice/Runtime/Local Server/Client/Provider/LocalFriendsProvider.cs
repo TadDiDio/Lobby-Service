@@ -20,7 +20,11 @@ namespace LobbyService.LocalServer
         public void StartFriendPolling(FriendDiscoveryFilter filter, float intervalSeconds, CancellationToken token = default)
         {
             LocalProvider.EnsureInitialized();
-            
+
+            // Only ever one loop: otherwise a second start (re-initialization, scene reload) leaks the first
+            // loop, whose token is lost and can never be cancelled.
+            StopFriendPolling();
+
             _pollingInterval = intervalSeconds;
 
             _friendCts = new CancellationTokenSource();
@@ -75,10 +79,7 @@ namespace LobbyService.LocalServer
 
         public void Dispose()
         {
-            if (_friendCts is { IsCancellationRequested: false })
-            {
-                _friendCts.Cancel();
-            }
+            StopFriendPolling();
         }
     }
 }

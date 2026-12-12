@@ -8,6 +8,11 @@ namespace LobbyService.LocalServer
 {
     public class MessageWriter : IDisposable
     {
+        /// <summary>
+        /// Raised once if writing fails because the connection was lost. Not raised by <see cref="Dispose"/>.
+        /// </summary>
+        public event Action OnDisconnected;
+
         private ConcurrentQueue<Message> _queue = new();
         private CancellationTokenSource _tokenSource;
 
@@ -25,6 +30,7 @@ namespace LobbyService.LocalServer
         
         private async Task SendLoopAsync(StreamWriter writer)
         {
+            var failed = false;
             try
             {
                 while (!_tokenSource.IsCancellationRequested)
@@ -39,12 +45,22 @@ namespace LobbyService.LocalServer
                         else await Task.Delay(10, _tokenSource.Token);
                     }
                     catch (OperationCanceledException) { break; }
-                    catch (IOException) { break; }
+                    catch (Exception e) when (e is IOException or ObjectDisposedException or System.Net.Sockets.SocketException)
+                    {
+                        failed = true;
+                        break;
+                    }
                 }
             }
             catch (Exception e)
             {
                 SharedLogger.WriteLine(e);
+            }
+
+            if (failed)
+            {
+                try { OnDisconnected?.Invoke(); }
+                catch (Exception e) { SharedLogger.WriteLine(e); }
             }
         }
 

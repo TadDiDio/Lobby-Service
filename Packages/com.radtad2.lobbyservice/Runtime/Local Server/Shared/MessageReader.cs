@@ -11,13 +11,27 @@ namespace LobbyService.LocalServer
         public event Action OnDisconnected;
         
         private CancellationTokenSource _tokenSource;
-        private bool _disposed;
+        private StreamReader _reader;
+        private int _started;
+        private volatile bool _disposed;
         
         
-        public MessageReader(StreamReader reader)
+        /// <param name="reader">The stream to read newline delimited messages from.</param>
+        /// <param name="autoStart">If false, call <see cref="Start"/> once handlers are subscribed.</param>
+        public MessageReader(StreamReader reader, bool autoStart = true)
         {
             _tokenSource = new CancellationTokenSource();
-            _ = ReceiveLoopAsync(reader);
+            _reader = reader;
+            if (autoStart) Start();
+        }
+
+        /// <summary>
+        /// Starts the receive loop. Calling more than once has no effect.
+        /// </summary>
+        public void Start()
+        {
+            if (Interlocked.Exchange(ref _started, 1) == 1) return;
+            _ = ReceiveLoopAsync(_reader);
         }
         
         public async Task<Message> WaitForMessageAsync(Guid messageId, float timeoutSeconds, CancellationToken token)
@@ -68,7 +82,8 @@ namespace LobbyService.LocalServer
                         line = await reader.ReadLineAsync().AsCancellable(_tokenSource.Token);
                     }
                     catch (OperationCanceledException) { break; }
-                    catch (IOException) { break; } 
+                    catch (IOException) { break; }
+                    catch (ObjectDisposedException) { break; }
 
                     if (line == null) break;
 
@@ -77,15 +92,27 @@ namespace LobbyService.LocalServer
                         SharedLogger.WriteLine($"Received badly formatted message: {Environment.NewLine}{line}.");
                         continue;
                     }
-                
-                    OnMessage?.Invoke(message);
-                }
 
-                OnDisconnected?.Invoke();
+                    try
+                    {
+                        OnMessage?.Invoke(message);
+                    }
+                    catch (Exception e)
+                    {
+                        // A failing handler must not end the loop, otherwise the connection would
+                        // silently stop being read and OnDisconnected would never be raised.
+                        SharedLogger.WriteLine(e);
+                    }
+                }
             }
             catch (Exception e)
             {
                 SharedLogger.WriteLine(e);
+            }
+            finally
+            {
+                try { OnDisconnected?.Invoke(); }
+                catch (Exception e) { SharedLogger.WriteLine(e); }
             }
         }
 
